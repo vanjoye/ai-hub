@@ -1,0 +1,354 @@
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use core::ffi::c_void;
+use std::collections::HashSet;
+
+const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x01;
+const GW_OWNER: u32 = 4;
+const SW_RESTORE: i32 = 9;
+const SW_SHOW: i32 = 5;
+const SWP_SHOWWINDOW: u32 = 0x0040;
+const WM_CLOSE: u32 = 0x0010;
+const SPI_GETWORKAREA: u32 = 0x0030;
+
+#[repr(C)]
+struct DataBlob {
+    cb_data: u32,
+    pb_data: *mut u8,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+type WndEnumProc = Option<unsafe extern "system" fn(hwnd: isize, lparam: isize) -> i32>;
+
+#[link(name = "crypt32")]
+extern "system" {
+    fn CryptProtectData(
+        p_data_in: *const DataBlob,
+        sz_data_descr: *const u16,
+        p_optional_entropy: *const DataBlob,
+        pv_reserved: *mut c_void,
+        p_prompt_struct: *mut c_void,
+        dw_flags: u32,
+        p_data_out: *mut DataBlob,
+    ) -> i32;
+
+    fn CryptUnprotectData(
+        p_data_in: *const DataBlob,
+        ppsz_data_descr: *mut *mut u16,
+        p_optional_entropy: *const DataBlob,
+        pv_reserved: *mut c_void,
+        p_prompt_struct: *mut c_void,
+        dw_flags: u32,
+        p_data_out: *mut DataBlob,
+    ) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    fn GetLastError() -> u32;
+    fn GetCurrentThreadId() -> u32;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn EnumWindows(lp_enum_func: WndEnumProc, l_param: isize) -> i32;
+    fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
+    fn IsWindowVisible(hwnd: isize) -> i32;
+    fn IsIconic(hwnd: isize) -> i32;
+    fn GetWindow(hwnd: isize, u_cmd: u32) -> isize;
+    fn GetClassNameW(hwnd: isize, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+    fn GetWindowTextLengthW(hwnd: isize) -> i32;
+    fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
+    fn BringWindowToTop(hwnd: isize) -> i32;
+    fn GetForegroundWindow() -> isize;
+    fn AttachThreadInput(id_attach: u32, id_attach_to: u32, f_attach: i32) -> i32;
+    fn SetWindowPos(
+        hwnd: isize,
+        hwnd_insert_after: isize,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        u_flags: u32,
+    ) -> i32;
+    fn SetForegroundWindow(hwnd: isize) -> i32;
+    fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+    fn SystemParametersInfoW(
+        ui_action: u32,
+        ui_param: u32,
+        pv_param: *mut c_void,
+        f_win_ini: u32,
+    ) -> i32;
+}
+
+/// Encrypt sensitive strings (e.g. proxy password) via Windows current-user DPAPI.
+pub fn dpapi_encrypt(plaintext: &str) -> Result<String, String> {
+    if plaintext.is_empty() {
+        return Ok(String::new());
+    }
+    let bytes = plaintext.as_bytes();
+    let in_blob = DataBlob {
+        cb_data: bytes.len() as u32,
+        pb_data: bytes.as_ptr() as *mut u8,
+    };
+    let mut out_blob = DataBlob {
+        cb_data: 0,
+        pb_data: std::ptr::null_mut(),
+    };
+
+    unsafe {
+        let ok = CryptProtectData(
+            &in_blob,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        );
+        if ok == 0 || out_blob.pb_data.is_null() {
+            return Err(format!("Windows DPAPI 加密失败 (Code {})", GetLastError()));
+        }
+        let slice = std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize);
+        let encoded = B64.encode(slice);
+        LocalFree(out_blob.pb_data as *mut c_void);
+        Ok(format!("dpapi:{}", encoded))
+    }
+}
+
+/// Decrypt DPAPI-protected string.
+pub fn dpapi_decrypt(stored: &str) -> Result<String, String> {
+    if stored.is_empty() {
+        return Ok(String::new());
+    }
+    let Some(b64_part) = stored.strip_prefix("dpapi:") else {
+        return Ok(stored.to_string());
+    };
+    let mut raw = B64
+        .decode(b64_part)
+        .map_err(|e| format!("DPAPI Base64 解码错误: {}", e))?;
+    let in_blob = DataBlob {
+        cb_data: raw.len() as u32,
+        pb_data: raw.as_mut_ptr(),
+    };
+    let mut out_blob = DataBlob {
+        cb_data: 0,
+        pb_data: std::ptr::null_mut(),
+    };
+
+    unsafe {
+        let ok = CryptUnprotectData(
+            &in_blob,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        );
+        if ok == 0 || out_blob.pb_data.is_null() {
+            return Err(format!("Windows DPAPI 解密失败 (Code {})", GetLastError()));
+        }
+        let slice = std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize);
+        let text = String::from_utf8_lossy(slice).into_owned();
+        LocalFree(out_blob.pb_data as *mut c_void);
+        Ok(text)
+    }
+}
+
+struct EnumContext {
+    target_pids: HashSet<u32>,
+    ordered_pids: Vec<u32>,
+    found: Vec<(u32, isize)>,
+}
+
+unsafe extern "system" fn enum_chromium_windows_cb(hwnd: isize, lparam: isize) -> i32 {
+    let ctx = &mut *(lparam as *mut EnumContext);
+    if IsWindowVisible(hwnd) == 0 {
+        return 1;
+    }
+    if GetWindow(hwnd, GW_OWNER) != 0 {
+        return 1;
+    }
+    if GetWindowTextLengthW(hwnd) <= 0 {
+        return 1;
+    }
+
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    if !ctx.target_pids.contains(&pid) {
+        return 1;
+    }
+
+    let mut class_buf = [0u16; 64];
+    let len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+    if len > 0 {
+        let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
+        if class_name == "Chrome_WidgetWin_1" {
+            ctx.found.push((pid, hwnd));
+        }
+    }
+    1
+}
+
+pub fn find_browser_windows_for_pids(pids: &[u32]) -> Vec<(u32, isize)> {
+    if pids.is_empty() {
+        return Vec::new();
+    }
+    let mut ctx = EnumContext {
+        target_pids: pids.iter().copied().collect(),
+        ordered_pids: pids.to_vec(),
+        found: Vec::new(),
+    };
+    unsafe {
+        EnumWindows(
+            Some(enum_chromium_windows_cb),
+            (&mut ctx as *mut EnumContext) as isize,
+        );
+    }
+
+    let mut ordered = Vec::new();
+    let mut seen_hwnd = HashSet::new();
+    for pid in &ctx.ordered_pids {
+        for (f_pid, hwnd) in &ctx.found {
+            if f_pid == pid && seen_hwnd.insert(*hwnd) {
+                ordered.push((*pid, *hwnd));
+            }
+        }
+    }
+    ordered
+}
+
+/// Reliably restore and bring an existing isolated browser window to the foreground on Windows 10/11.
+pub fn activate_browser_window_for_pids(pids: &[u32]) -> bool {
+    let wins = find_browser_windows_for_pids(pids);
+    let Some((_, hwnd)) = wins.first().copied() else {
+        return false;
+    };
+
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let mut fg_pid: u32 = 0;
+        let fg_tid = if fg != 0 {
+            GetWindowThreadProcessId(fg, &mut fg_pid)
+        } else {
+            0
+        };
+
+        if fg_tid != 0 && fg_tid != cur_tid {
+            AttachThreadInput(cur_tid, fg_tid, 1);
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+            AttachThreadInput(cur_tid, fg_tid, 0);
+        } else {
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+        }
+    }
+    true
+}
+
+/// Gracefully close ONLY windows belonging to a specific isolated browser PID via WM_CLOSE.
+pub fn graceful_close_pid_windows(pid: u32) -> usize {
+    let wins = find_browser_windows_for_pids(&[pid]);
+    let count = wins.len();
+    unsafe {
+        for (_, hwnd) in wins {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+    }
+    count
+}
+
+pub fn get_desktop_work_area() -> Rect {
+    let mut rect = Rect {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1040,
+    };
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            (&mut rect as *mut Rect) as *mut c_void,
+            0,
+        );
+    }
+    rect
+}
+
+pub fn tile_windows_by_pids(pids: &[u32], layout: &str) -> Result<usize, String> {
+    let wins = find_browser_windows_for_pids(pids);
+    if wins.is_empty() {
+        return Err("未找到已打开的对应 AI 浏览器窗口，请先打开账号".to_string());
+    }
+
+    let area = get_desktop_work_area();
+    let total_w = (area.right - area.left).max(800);
+    let total_h = (area.bottom - area.top).max(600);
+    let n = wins.len() as i32;
+
+    let (cols, rows) = if layout == "grid" && n >= 4 {
+        let c = (n as f64).sqrt().ceil() as i32;
+        let r = (n + c - 1) / c;
+        (c, r)
+    } else {
+        (n, 1)
+    };
+
+    let cell_w = total_w / cols;
+    let cell_h = total_h / rows;
+
+    unsafe {
+        for (idx, (_, hwnd)) in wins.iter().enumerate() {
+            let i = idx as i32;
+            let col = i % cols;
+            let row = i / cols;
+            let x = area.left + col * cell_w;
+            let y = area.top + row * cell_h;
+            let w = if col == cols - 1 { area.right - x } else { cell_w };
+            let h = if row == rows - 1 { area.bottom - y } else { cell_h };
+
+            if IsIconic(*hwnd) != 0 {
+                ShowWindow(*hwnd, SW_RESTORE);
+            }
+            SetWindowPos(*hwnd, 0, x, y, w, h, SWP_SHOWWINDOW);
+            SetForegroundWindow(*hwnd);
+        }
+    }
+
+    Ok(wins.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_dpapi_roundtrip_and_empty() {
+        assert_eq!(dpapi_encrypt("").unwrap(), "");
+        assert_eq!(dpapi_decrypt("").unwrap(), "");
+        let secret = "My_Proxy_Secret_2026!@#";
+        let encrypted = dpapi_encrypt(secret).expect("DPAPI encrypt");
+        assert!(encrypted.starts_with("dpapi:"));
+        assert!(!encrypted.contains(secret));
+        let decrypted = dpapi_decrypt(&encrypted).expect("DPAPI decrypt");
+        assert_eq!(decrypted, secret);
+    }
+}

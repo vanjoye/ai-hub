@@ -1,0 +1,22 @@
+[package]
+name = "ai-hub"
+version = "1.0.0"
+description = "AI Hub (智匣) V1.0 — 本地运行的 AI 多账号隔离管理桌面工具"
+authors = ["AI Hub Local Team"]
+license = "MIT"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2.0", features = [] }
+
+[dependencies]
+tauri = { version = "2.2", features = ["tray-icon"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+rusqlite = { version = "0.32", features = ["bundled"] }
+reqwest = { version = "0.12", features = ["json", "socks"] }
+tokio = { version = "1.42", features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }
+uuid = { version = "1.11", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+base64 = "0.22"
+url = "2.5"

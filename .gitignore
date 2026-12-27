@@ -1,0 +1,27 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# Rust / Tauri build artifacts
+target/
+src-tauri/target/
+src-tauri/gen/
+
+# Local runtime data & databases (never commit personal profiles or DBs)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.log
+userdata/
+profiles/
+backups/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/
+.idea/
