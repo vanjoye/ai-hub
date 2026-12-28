@@ -14,6 +14,7 @@ import { hubApi } from "../api";
 import { useHubStore } from "../store/useHubStore";
 import { AccountDto } from "../types";
 import { Badge, Button, PlatformAvatar } from "./ui";
+import { LaunchModeBadge, SplitLaunchButton } from "./SplitLaunchButton";
 
 export function WorkbenchView() {
   const {
@@ -23,6 +24,7 @@ export function WorkbenchView() {
     launchHistory,
     setNav,
     openAddAccountModal,
+    openEditAccountModal,
     loadBootstrap,
     refreshRuntimes,
     notify,
@@ -65,9 +67,24 @@ export function WorkbenchView() {
     return [...pinned, ...recent].slice(0, 6);
   }, [activeAccounts]);
 
-  const handleOpenOrSwitch = async (acc: AccountDto) => {
+  const handleDefaultLaunch = async (acc: AccountDto) => {
     try {
-      const res = await hubApi.openAccountBrowser(acc.id, false);
+      const res = await hubApi.launchAccountWithMode(acc.id);
+      notify(res.message, "success");
+      await loadBootstrap();
+      window.setTimeout(() => void refreshRuntimes(), 700);
+    } catch (err) {
+      notify(String(err), "error");
+    }
+  };
+
+  const handleTempLaunch = async (
+    acc: AccountDto,
+    tempMode: string,
+    tempBrowser?: string
+  ) => {
+    try {
+      const res = await hubApi.launchAccountWithMode(acc.id, tempMode, tempBrowser);
       notify(res.message, "success");
       await loadBootstrap();
       window.setTimeout(() => void refreshRuntimes(), 700);
@@ -236,6 +253,7 @@ export function WorkbenchView() {
                           <span className="font-semibold text-[13.5px] truncate">
                             {acc.nickname}
                           </span>
+                          <LaunchModeBadge acc={acc} />
                           {acc.isPinned && (
                             <Badge tone="accent" className="px-1.5 py-0 text-[10px]">
                               固定
@@ -248,14 +266,13 @@ export function WorkbenchView() {
                         </div>
                       </div>
                     </div>
-                    <Button
-                      variant={running ? "accent" : "primary"}
-                      size="sm"
-                      onClick={() => void handleOpenOrSwitch(acc)}
-                    >
-                      {running ? <ExternalLink size={12} /> : <Play size={12} />}
-                      {running ? "切换" : "打开"}
-                    </Button>
+                    <SplitLaunchButton
+                      acc={acc}
+                      isRunning={running}
+                      onDefaultLaunch={(a) => void handleDefaultLaunch(a)}
+                      onTempLaunch={(a, m, b) => void handleTempLaunch(a, m, b)}
+                      onOpenDefaultSettings={(a) => openEditAccountModal(a)}
+                    />
                   </div>
                 );
               })}

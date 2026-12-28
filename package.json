@@ -1,8 +1,8 @@
 {
   "name": "ai-hub",
   "private": true,
-  "version": "1.0.0",
-  "description": "AI Hub (智匣) V1.0 — 本地运行的 AI 多账号隔离管理桌面工作台",
+  "version": "1.1.0",
+  "description": "AI Hub (智匣) V1.1 — 本地运行的 AI 多账号多启动方式管理桌面工作台",
   "type": "module",
   "scripts": {
     "dev": "vite",

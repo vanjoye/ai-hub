@@ -3,6 +3,7 @@ import { hubApi, isTauri } from "../api";
 import {
   AccountDto,
   AccountRuntimeDto,
+  DesktopClientDto,
   GroupDto,
   LaunchHistoryDto,
   NavKey,
@@ -20,6 +21,7 @@ interface HubState {
   ready: boolean;
   activeNav: NavKey;
   platforms: PlatformDto[];
+  desktopClients: DesktopClientDto[];
   accounts: AccountDto[];
   runtimeMap: Record<string, AccountRuntimeDto>;
   groups: GroupDto[];
@@ -56,6 +58,7 @@ interface HubState {
   toggleSidebar: () => Promise<void>;
   setHideEmptyPlatforms: (hide: boolean) => Promise<void>;
   setViewMode: (mode: ViewMode) => Promise<void>;
+  setDesktopClients: (clients: DesktopClientDto[]) => void;
 }
 
 export function applyResolvedTheme(mode: ThemeSetting) {
@@ -71,6 +74,7 @@ export const useHubStore = create<HubState>((set, get) => ({
   ready: false,
   activeNav: "workbench",
   platforms: [],
+  desktopClients: [],
   accounts: [],
   runtimeMap: {},
   groups: [],
@@ -140,6 +144,7 @@ export const useHubStore = create<HubState>((set, get) => ({
       set({
         ready: true,
         platforms: data.platforms,
+        desktopClients: data.desktopClients,
         accounts: data.accounts,
         runtimeMap: rtMap,
         groups: data.groups,
@@ -216,4 +221,5 @@ export const useHubStore = create<HubState>((set, get) => ({
       await hubApi.updateSettings({ view_mode: mode });
     }
   },
+  setDesktopClients: (clients) => set({ desktopClients: clients }),
 }));

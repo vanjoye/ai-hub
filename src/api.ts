@@ -4,6 +4,7 @@ import {
   AccountInput,
   AccountRuntimeDto,
   BootstrapBundleDto,
+  DesktopClientDto,
   GroupDto,
   IpTestResultDto,
   LaunchActionResultDto,
@@ -66,6 +67,39 @@ export const hubApi = {
       forceNewWindow,
       overrideMode: overrideMode ?? null,
     }),
+  launchAccountWithMode: (
+    id: string,
+    tempMode?: string,
+    tempBrowser?: string,
+    forceNewWindow = false
+  ) =>
+    invoke<LaunchActionResultDto>("launch_account_with_mode", {
+      id,
+      tempMode: tempMode ?? null,
+      tempBrowser: tempBrowser ?? null,
+      forceNewWindow,
+    }),
+  setAccountDefaultLaunchMode: (
+    id: string,
+    launchMode: string,
+    customExePath?: string
+  ) =>
+    invoke<AccountDto>("set_account_default_launch_mode", {
+      id,
+      launchMode,
+      customExePath: customExePath ?? null,
+    }),
+  detectDesktopClients: () => invoke<DesktopClientDto[]>("detect_desktop_clients"),
+  setManualDesktopClient: (platformId: string, exePath: string) =>
+    invoke<DesktopClientDto[]>("set_manual_desktop_client", { platformId, exePath }),
+  clearManualDesktopClient: (platformId: string) =>
+    invoke<DesktopClientDto[]>("clear_manual_desktop_client", { platformId }),
+  testDesktopClientLaunch: (platformId: string) =>
+    invoke<LaunchActionResultDto>("test_desktop_client_launch", { platformId }),
+  testCustomExeLaunch: (exePath: string) =>
+    invoke<LaunchActionResultDto>("test_custom_exe_launch", { exePath }),
+  pickLocalExe: (title?: string) =>
+    invoke<string | null>("pick_local_exe_cmd", { title: title ?? null }),
   activateAccountWindow: (id: string) => invoke<boolean>("activate_account_window", { id }),
   closeAccountBrowser: (id: string) => invoke<boolean>("close_account_browser", { id }),
   closeAllBrowsers: () => invoke<number>("close_all_browsers"),

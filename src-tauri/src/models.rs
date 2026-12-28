@@ -93,6 +93,22 @@ pub struct SubscriptionDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DesktopClientDto {
+    pub platform_id: String,
+    pub client_name: String,
+    pub install_status: String, // "detected" | "manual" | "not_detected"
+    pub launch_kind: String,    // "exe" | "aumid" | "none"
+    pub exe_path: String,
+    pub app_id: String,
+    pub detection_source: String,
+    pub manual_override: bool,
+    pub multi_instance_supported: bool,
+    pub is_running: bool,
+    pub last_checked_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AccountDto {
     pub id: String,
     pub platform_id: String,
@@ -105,6 +121,10 @@ pub struct AccountDto {
     pub group_id: String,
     pub group_name: String,
     pub tags: Vec<TagDto>,
+    #[serde(default = "default_launch_mode")]
+    pub launch_mode: String, // "desktop_client" | "browser_isolated" | "browser_app" | "default_browser" | "custom_exe"
+    #[serde(default)]
+    pub custom_exe_path: String,
     pub browser: String,     // "edge" | "chrome"
     pub window_mode: String, // "standard" | "app"
     pub network_mode: String, // "system" | "direct" | "proxy"
@@ -140,6 +160,10 @@ pub struct AccountInput {
     pub custom_reset_time: String,
     pub quota_status: String, // "known" | "unknown" | "unsupported" | "manual_needed"
     pub quota_text: String,
+    #[serde(default = "default_launch_mode")]
+    pub launch_mode: String, // "desktop_client" | "browser_isolated" | "browser_app" | "default_browser" | "custom_exe"
+    #[serde(default)]
+    pub custom_exe_path: String,
     pub browser: String,
     pub window_mode: String,
     pub network_mode: String, // "system" | "direct" | "proxy"
@@ -147,6 +171,10 @@ pub struct AccountInput {
     pub custom_url: String,
     pub is_favorite: bool,
     pub is_pinned: bool,
+}
+
+fn default_launch_mode() -> String {
+    "browser_isolated".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -241,6 +269,7 @@ pub struct LaunchActionResultDto {
 #[serde(rename_all = "camelCase")]
 pub struct BootstrapBundleDto {
     pub platforms: Vec<PlatformDto>,
+    pub desktop_clients: Vec<DesktopClientDto>,
     pub accounts: Vec<AccountDto>,
     pub runtimes: Vec<AccountRuntimeDto>,
     pub groups: Vec<GroupDto>,

@@ -60,6 +60,7 @@ extern "system" {
 #[link(name = "user32")]
 extern "system" {
     fn EnumWindows(lp_enum_func: WndEnumProc, l_param: isize) -> i32;
+    fn EnumChildWindows(hwnd_parent: isize, lp_enum_func: WndEnumProc, l_param: isize) -> i32;
     fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
     fn IsWindowVisible(hwnd: isize) -> i32;
     fn IsIconic(hwnd: isize) -> i32;
@@ -87,6 +88,50 @@ extern "system" {
         pv_param: *mut c_void,
         f_win_ini: u32,
     ) -> i32;
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteW(
+        hwnd: isize,
+        lp_operation: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show_cmd: i32,
+    ) -> isize;
+}
+
+#[repr(C)]
+struct OpenFileNameW {
+    l_struct_size: u32,
+    hwnd_owner: isize,
+    h_instance: isize,
+    lpstr_filter: *const u16,
+    lpstr_custom_filter: *mut u16,
+    n_max_cust_filter: u32,
+    n_filter_index: u32,
+    lpstr_file: *mut u16,
+    n_max_file: u32,
+    lpstr_file_title: *mut u16,
+    n_max_file_title: u32,
+    lpstr_initial_dir: *const u16,
+    lpstr_title: *const u16,
+    flags: u32,
+    n_file_offset: u16,
+    n_file_extension: u16,
+    lpstr_def_ext: *const u16,
+    l_cust_data: isize,
+    lpfn_hook: isize,
+    lp_template_name: *const u16,
+    pv_reserved: *mut c_void,
+    dw_reserved: u32,
+    flags_ex: u32,
+}
+
+#[link(name = "comdlg32")]
+extern "system" {
+    fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
 }
 
 /// Encrypt sensitive strings (e.g. proxy password) via Windows current-user DPAPI.
@@ -233,7 +278,11 @@ pub fn activate_browser_window_for_pids(pids: &[u32]) -> bool {
     let Some((_, hwnd)) = wins.first().copied() else {
         return false;
     };
+    bring_hwnd_to_foreground(hwnd);
+    true
+}
 
+fn bring_hwnd_to_foreground(hwnd: isize) {
     unsafe {
         if IsIconic(hwnd) != 0 {
             ShowWindow(hwnd, SW_RESTORE);
@@ -260,7 +309,163 @@ pub fn activate_browser_window_for_pids(pids: &[u32]) -> bool {
             SetForegroundWindow(hwnd);
         }
     }
-    true
+}
+
+struct ChildMatchCtx {
+    target_pids: HashSet<u32>,
+    matched_pid: Option<u32>,
+}
+
+unsafe extern "system" fn enum_child_pid_cb(hwnd: isize, lparam: isize) -> i32 {
+    let ctx = &mut *(lparam as *mut ChildMatchCtx);
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    if ctx.target_pids.contains(&pid) {
+        ctx.matched_pid = Some(pid);
+        return 0;
+    }
+    1
+}
+
+unsafe extern "system" fn enum_any_app_windows_cb(hwnd: isize, lparam: isize) -> i32 {
+    let ctx = &mut *(lparam as *mut EnumContext);
+    if IsWindowVisible(hwnd) == 0 {
+        return 1;
+    }
+    if GetWindow(hwnd, GW_OWNER) != 0 {
+        return 1;
+    }
+    if GetWindowTextLengthW(hwnd) <= 0 {
+        return 1;
+    }
+
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    if ctx.target_pids.contains(&pid) {
+        ctx.found.push((pid, hwnd));
+        return 1;
+    }
+
+    // Handle Store/UWP apps hosted inside ApplicationFrameWindow
+    let mut class_buf = [0u16; 64];
+    let len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+    if len > 0 {
+        let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
+        if class_name == "ApplicationFrameWindow" {
+            let mut child_ctx = ChildMatchCtx {
+                target_pids: ctx.target_pids.clone(),
+                matched_pid: None,
+            };
+            EnumChildWindows(
+                hwnd,
+                Some(enum_child_pid_cb),
+                (&mut child_ctx as *mut ChildMatchCtx) as isize,
+            );
+            if let Some(m_pid) = child_ctx.matched_pid {
+                ctx.found.push((m_pid, hwnd));
+            }
+        }
+    }
+    1
+}
+
+/// Find visible top-level windows for ANY desktop application PIDs (Electron, WinUI, Qt, UWP, etc.),
+/// restore if minimized, and bring to foreground.
+pub fn activate_any_window_for_pids(pids: &[u32]) -> bool {
+    if pids.is_empty() {
+        return false;
+    }
+    let mut ctx = EnumContext {
+        target_pids: pids.iter().copied().collect(),
+        ordered_pids: pids.to_vec(),
+        found: Vec::new(),
+    };
+    unsafe {
+        EnumWindows(
+            Some(enum_any_app_windows_cb),
+            (&mut ctx as *mut EnumContext) as isize,
+        );
+    }
+    if let Some((_, hwnd)) = ctx.found.first().copied() {
+        bring_hwnd_to_foreground(hwnd);
+        true
+    } else {
+        false
+    }
+}
+
+/// Open a validated HTTP/HTTPS URL in the Windows default browser via ShellExecuteW (no shell command string).
+pub fn open_url_in_default_browser(url: &str) -> Result<(), String> {
+    let op_w: Vec<u16> = "open\0".encode_utf16().collect();
+    let url_w: Vec<u16> = format!("{}\0", url).encode_utf16().collect();
+    let res = unsafe {
+        ShellExecuteW(
+            0,
+            op_w.as_ptr(),
+            url_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOW,
+        )
+    };
+    if res <= 32 {
+        return Err(format!("调用 Windows 默认浏览器失败 (错误码 {})", res));
+    }
+    Ok(())
+}
+
+/// Open native Windows file picker filtered to `.exe` applications.
+pub fn pick_exe_file_dialog(title: &str) -> Result<Option<String>, String> {
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+
+    let mut file_buf = vec![0u16; 1024];
+    let filter_w: Vec<u16> = "Windows 应用程序 (*.exe)\0*.exe\0\0"
+        .encode_utf16()
+        .collect();
+    let title_w: Vec<u16> = format!("{}\0", title).encode_utf16().collect();
+
+    let mut ofn = OpenFileNameW {
+        l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: 0,
+        h_instance: 0,
+        lpstr_filter: filter_w.as_ptr(),
+        lpstr_custom_filter: std::ptr::null_mut(),
+        n_max_cust_filter: 0,
+        n_filter_index: 1,
+        lpstr_file: file_buf.as_mut_ptr(),
+        n_max_file: file_buf.len() as u32,
+        lpstr_file_title: std::ptr::null_mut(),
+        n_max_file_title: 0,
+        lpstr_initial_dir: std::ptr::null(),
+        lpstr_title: title_w.as_ptr(),
+        flags: OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR,
+        n_file_offset: 0,
+        n_file_extension: 0,
+        lpstr_def_ext: std::ptr::null(),
+        l_cust_data: 0,
+        lpfn_hook: 0,
+        lp_template_name: std::ptr::null(),
+        pv_reserved: std::ptr::null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return Ok(None);
+    }
+    let nul_pos = file_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(file_buf.len());
+    let path = String::from_utf16_lossy(&file_buf[..nul_pos]);
+    if path.trim().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(path))
+    }
 }
 
 /// Gracefully close ONLY windows belonging to a specific isolated browser PID via WM_CLOSE.

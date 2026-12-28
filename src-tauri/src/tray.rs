@@ -1,7 +1,5 @@
 use crate::AppState;
-use crate::browser::{
-    close_all_managed_browsers, get_accounts_runtime_snapshot, open_or_activate_account,
-};
+use crate::browser::{close_all_managed_browsers, get_accounts_runtime_snapshot};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
@@ -139,7 +137,7 @@ pub fn refresh_tray_menu<R: Runtime>(app: &AppHandle<R>) {
 pub fn setup_system_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let menu = build_dynamic_tray_menu(app)?;
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
-        .tooltip("AI Hub · 智匣 V1.0")
+        .tooltip("AI Hub · 智匣 V1.1")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| {
@@ -164,7 +162,7 @@ pub fn setup_system_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
                 let state = app.state::<AppState>();
                 if let Ok(db) = state.db() {
                     if let Ok(acc) = db.get_account(acc_id) {
-                        let _ = open_or_activate_account(&db, &acc, &state.tracker, false, None);
+                        let _ = crate::dispatch_account_launch(&db, &acc, &state.tracker, None, None, false);
                         let _ = app.emit("app://refresh-data", ());
                     }
                 }

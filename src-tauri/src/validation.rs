@@ -76,6 +76,58 @@ pub fn validate_browser_executable(raw: &str) -> Result<PathBuf, String> {
     Ok(p)
 }
 
+/// Validate a user-selected local desktop application executable (`.exe`).
+/// Strictly rejects shell/script interpreters to prevent arbitrary command execution.
+pub fn validate_local_application_exe(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("程序路径不能为空".to_string());
+    }
+    if trimmed.contains("..") {
+        return Err("安全拦截：路径中禁止包含相对上级目录 `..`".to_string());
+    }
+
+    let p = PathBuf::from(trimmed);
+    if !p.is_absolute() {
+        return Err("请指定完整的绝对磁盘路径（例如 D:\\App\\client.exe）".to_string());
+    }
+    if !p.exists() || !p.is_file() {
+        return Err(format!("未找到指定的本地程序文件: {}", trimmed));
+    }
+
+    let file_name = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if !file_name.ends_with(".exe") {
+        return Err("仅允许选择 Windows .exe 应用程序".to_string());
+    }
+
+    let forbidden_interpreters = [
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "wscript.exe",
+        "cscript.exe",
+        "mshta.exe",
+        "rundll32.exe",
+        "regsvr32.exe",
+        "bash.exe",
+        "wsl.exe",
+        "conhost.exe",
+    ];
+    if forbidden_interpreters.contains(&file_name.as_str()) {
+        return Err(format!(
+            "安全拦截：禁止关联系统脚本或命令行解释器 ({})",
+            file_name
+        ));
+    }
+
+    Ok(p)
+}
+
 /// Validate that a profile directory identifier is a canonical UUID v4/hex string (prevents path traversal).
 pub fn validate_profile_uuid(raw: &str) -> Result<String, String> {
     let parsed = Uuid::parse_str(raw.trim())
@@ -130,5 +182,14 @@ mod tests {
         let id = Uuid::new_v4().to_string();
         assert!(validate_profile_uuid(&id).is_ok());
         assert!(validate_profile_uuid("../../../etc/passwd").is_err());
+    }
+
+    #[test]
+    fn test_validate_local_application_exe() {
+        assert!(validate_local_application_exe(r"C:\Windows\System32\cmd.exe").is_err());
+        assert!(validate_local_application_exe(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe").is_err());
+        assert!(validate_local_application_exe(r"relative\app.exe").is_err());
+        assert!(validate_local_application_exe(r"C:\NonExistent\app.exe").is_err());
+        assert!(validate_local_application_exe(r"C:\Windows\notepad.exe").is_ok());
     }
 }

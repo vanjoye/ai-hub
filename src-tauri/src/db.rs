@@ -1,6 +1,8 @@
 use crate::models::*;
 use crate::usage::{LocalHonestUsageProvider, ManualUsageRecord, UsageProvider};
-use crate::validation::{validate_data_root_path, validate_http_url, validate_profile_uuid};
+use crate::validation::{
+    validate_data_root_path, validate_http_url, validate_local_application_exe, validate_profile_uuid,
+};
 use crate::win32::{dpapi_decrypt, dpapi_encrypt};
 use chrono::{Local, NaiveDate};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -9,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 1;
+pub const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 pub fn bootstrap_config_dir() -> PathBuf {
     std::env::var("LOCALAPPDATA")
@@ -295,6 +297,120 @@ impl Database {
             tx.commit().map_err(|e| format!("提交迁移事务失败: {}", e))?;
         }
 
+        if current_ver < 2 {
+            let tx = conn
+                .transaction()
+                .map_err(|e| format!("开启 V2 数据库迁移事务失败: {}", e))?;
+
+            // 1. Safely extend accounts table without touching existing rows
+            let mut has_launch_mode = false;
+            let mut has_custom_exe = false;
+            {
+                let mut col_stmt = tx
+                    .prepare("PRAGMA table_info(accounts)")
+                    .map_err(|e| format!("检查 accounts 表结构失败: {}", e))?;
+                let cols = col_stmt
+                    .query_map([], |r| r.get::<_, String>(1))
+                    .map_err(|e| format!("读取 accounts 列名失败: {}", e))?;
+                for col in cols {
+                    let name = col.unwrap_or_default();
+                    if name == "launch_mode" {
+                        has_launch_mode = true;
+                    } else if name == "custom_exe_path" {
+                        has_custom_exe = true;
+                    }
+                }
+            }
+
+            if !has_launch_mode {
+                tx.execute(
+                    "ALTER TABLE accounts ADD COLUMN launch_mode TEXT NOT NULL DEFAULT 'browser_isolated'",
+                    [],
+                )
+                .map_err(|e| format!("添加 accounts.launch_mode 列失败: {}", e))?;
+            }
+            if !has_custom_exe {
+                tx.execute(
+                    "ALTER TABLE accounts ADD COLUMN custom_exe_path TEXT NOT NULL DEFAULT ''",
+                    [],
+                )
+                .map_err(|e| format!("添加 accounts.custom_exe_path 列失败: {}", e))?;
+            }
+
+            // Preserve V1 launch behavior for every existing account
+            tx.execute(
+                "UPDATE accounts
+                 SET launch_mode = CASE
+                    WHEN window_mode = 'app' THEN 'browser_app'
+                    ELSE 'browser_isolated'
+                 END",
+                [],
+            )
+            .map_err(|e| format!("回填已有账号默认启动方式失败: {}", e))?;
+
+            // 2. Create desktop_clients table
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS desktop_clients (
+                    platform_id TEXT PRIMARY KEY,
+                    client_name TEXT NOT NULL,
+                    install_status TEXT NOT NULL DEFAULT 'not_detected',
+                    launch_kind TEXT NOT NULL DEFAULT 'none',
+                    exe_path TEXT NOT NULL DEFAULT '',
+                    app_id TEXT NOT NULL DEFAULT '',
+                    detection_source TEXT NOT NULL DEFAULT '',
+                    manual_override INTEGER NOT NULL DEFAULT 0,
+                    multi_instance_supported INTEGER NOT NULL DEFAULT 0,
+                    last_checked_at TEXT NOT NULL DEFAULT '',
+                    FOREIGN KEY (platform_id) REFERENCES platforms(platform_id) ON DELETE CASCADE
+                );",
+            )
+            .map_err(|e| format!("创建 desktop_clients 表失败: {}", e))?;
+
+            // 3. Upgrade built-in platforms cleanly without breaking existing foreign keys
+            let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+            tx.execute(
+                "UPDATE platforms SET platform_name = 'WorkBuddy 国内版', updated_at = ?1 WHERE platform_id = 'workbuddy'",
+                params![now],
+            )
+            .map_err(|e| format!("更新 WorkBuddy 国内版名称失败: {}", e))?;
+
+            let v2_platforms = [
+                ("workbuddy_ai", "WorkBuddy AI", "https://workbuddy.ai/", "WBAI", "#205EA6", "办公协同", 13, "WorkBuddy AI 国际/独立版"),
+                ("antigravity", "Antigravity", "https://antigravity.google/", "AGY", "#5E409D", "开发智能体", 14, "Google Antigravity 桌面端与网页入口"),
+            ];
+            for (id, name, url, icon, color, cat, order, notes) in v2_platforms {
+                tx.execute(
+                    "INSERT OR IGNORE INTO platforms
+                     (platform_id, platform_name, official_url, icon, color, category, sort_order, enabled, is_builtin, notes, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 1, ?8, ?9, ?9)",
+                    params![id, name, url, icon, color, cat, order, notes, now],
+                )
+                .map_err(|e| format!("写入 V2 新增平台失败: {}", e))?;
+            }
+
+            // 4. Optimize Mihomo Party dual-subscription proxy display names in-place (preserving ID, host, port, and account links)
+            tx.execute(
+                "UPDATE proxy_configs SET name = 'ChatGPT 专用线路', updated_at = ?1
+                 WHERE host = '127.0.0.1' AND port = 17901 AND name LIKE '%ChatGPT%'",
+                params![now],
+            )
+            .map_err(|e| format!("优化 ChatGPT 专用线路名称失败: {}", e))?;
+            tx.execute(
+                "UPDATE proxy_configs SET name = 'Gemini 专用线路', updated_at = ?1
+                 WHERE host = '127.0.0.1' AND port = 17902 AND name LIKE '%Gemini%'",
+                params![now],
+            )
+            .map_err(|e| format!("优化 Gemini 专用线路名称失败: {}", e))?;
+
+            tx.execute(
+                "INSERT INTO schema_migrations (version, description, applied_at) VALUES (?1, ?2, ?3)",
+                params![2_i64, "V1.1 multi-launch modes, desktop_clients table, Antigravity/WorkBuddy AI platforms, Mihomo proxy labels", now],
+            )
+            .map_err(|e| format!("记录 V2 迁移版本失败: {}", e))?;
+
+            tx.commit().map_err(|e| format!("提交 V2 迁移事务失败: {}", e))?;
+        }
+
         Ok(())
     }
 
@@ -311,7 +427,9 @@ impl Database {
             ("kimi", "Kimi", "https://www.kimi.com/", "KIMI", "#5E409D", "国产大模型", 9, "月之暗面 Kimi 官方入口（推荐直连）"),
             ("qianwen", "通义千问", "https://www.tongyi.com/qianwen/", "千问", "#5E409D", "国产大模型", 10, "阿里通义千问官方入口（推荐直连）"),
             ("yuanbao", "腾讯元宝", "https://yuanbao.tencent.com/", "元宝", "#24837B", "国产大模型", 11, "腾讯元宝官方入口（推荐直连）"),
-            ("workbuddy", "WorkBuddy", "https://workbuddy.ai/", "WB", "#24837B", "办公协同", 12, "支持按实际部署域名自定义启动网址"),
+            ("workbuddy", "WorkBuddy 国内版", "https://workbuddy.ai/", "WB", "#24837B", "办公协同", 12, "支持按实际部署域名自定义启动网址"),
+            ("workbuddy_ai", "WorkBuddy AI", "https://workbuddy.ai/", "WBAI", "#205EA6", "办公协同", 13, "WorkBuddy AI 国际/独立版"),
+            ("antigravity", "Antigravity", "https://antigravity.google/", "AGY", "#5E409D", "开发智能体", 14, "Google Antigravity 桌面端与网页入口"),
         ];
 
         for (id, name, url, icon, color, cat, order, notes) in builtin_platforms {
@@ -1013,7 +1131,7 @@ impl Database {
                 "SELECT id, platform_id, nickname, notes, email, group_id,
                         browser, window_mode, network_mode, proxy_config_id, custom_url,
                         is_favorite, is_pinned, is_archived, sort_order, profile_uuid,
-                        last_launched_at, created_at
+                        last_launched_at, created_at, launch_mode, custom_exe_path
                  FROM accounts
                  ORDER BY sort_order ASC, created_at ASC",
             )
@@ -1087,6 +1205,8 @@ impl Database {
                     group_id,
                     group_name,
                     tags: tag_map.get(&id).cloned().unwrap_or_default(),
+                    launch_mode: r.get(18)?,
+                    custom_exe_path: r.get(19)?,
                     browser: r.get(6)?,
                     window_mode: r.get(7)?,
                     network_mode,
@@ -1132,6 +1252,32 @@ impl Database {
         } else {
             validate_http_url(&input.custom_url, true)?
         };
+        let normalized_launch_mode = match input.launch_mode.trim() {
+            "desktop_client" | "browser_isolated" | "browser_app" | "default_browser" | "custom_exe" => {
+                input.launch_mode.trim().to_string()
+            }
+            _ => {
+                if input.window_mode == "app" {
+                    "browser_app".to_string()
+                } else {
+                    "browser_isolated".to_string()
+                }
+            }
+        };
+        let clean_custom_exe = if input.custom_exe_path.trim().is_empty() {
+            String::new()
+        } else {
+            validate_local_application_exe(&input.custom_exe_path)?
+                .to_string_lossy()
+                .into_owned()
+        };
+        let synced_window_mode = if normalized_launch_mode == "browser_app" {
+            "app".to_string()
+        } else if normalized_launch_mode == "browser_isolated" {
+            "standard".to_string()
+        } else {
+            input.window_mode.trim().to_string()
+        };
 
         let mut conn = self.connect()?;
         let tx = conn
@@ -1153,9 +1299,10 @@ impl Database {
                     "UPDATE accounts SET
                         platform_id = ?1, nickname = ?2, notes = ?3, email = ?4,
                         group_id = ?5, browser = ?6, window_mode = ?7,
-                        network_mode = ?8, proxy_config_id = ?9, custom_url = ?10,
-                        is_favorite = ?11, is_pinned = ?12, updated_at = ?13
-                     WHERE id = ?14",
+                        launch_mode = ?8, custom_exe_path = ?9,
+                        network_mode = ?10, proxy_config_id = ?11, custom_url = ?12,
+                        is_favorite = ?13, is_pinned = ?14, updated_at = ?15
+                     WHERE id = ?16",
                     params![
                         input.platform_id.trim(),
                         nickname,
@@ -1163,7 +1310,9 @@ impl Database {
                         input.email.trim(),
                         input.group_id.trim(),
                         input.browser.trim(),
-                        input.window_mode.trim(),
+                        synced_window_mode,
+                        normalized_launch_mode,
+                        clean_custom_exe,
                         input.network_mode.trim(),
                         input.proxy_config_id.trim(),
                         clean_custom_url,
@@ -1188,10 +1337,11 @@ impl Database {
                 tx.execute(
                     "INSERT INTO accounts (
                         id, platform_id, nickname, notes, email, group_id,
-                        browser, window_mode, network_mode, proxy_config_id, custom_url,
+                        browser, window_mode, launch_mode, custom_exe_path,
+                        network_mode, proxy_config_id, custom_url,
                         is_favorite, is_pinned, is_archived, sort_order, profile_uuid,
                         last_launched_at, created_at, updated_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, ?14, ?15, '', ?16, ?16)",
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, '', ?18, ?18)",
                     params![
                         new_id,
                         input.platform_id.trim(),
@@ -1200,7 +1350,9 @@ impl Database {
                         input.email.trim(),
                         input.group_id.trim(),
                         input.browser.trim(),
-                        input.window_mode.trim(),
+                        synced_window_mode,
+                        normalized_launch_mode,
+                        clean_custom_exe,
                         input.network_mode.trim(),
                         input.proxy_config_id.trim(),
                         clean_custom_url,
@@ -1347,6 +1499,122 @@ impl Database {
         )
         .map_err(|e| format!("修改账号网络配置失败: {}", e))?;
         self.get_account(id)
+    }
+
+    pub fn update_account_launch_mode(
+        &self,
+        id: &str,
+        launch_mode: &str,
+        custom_exe_path: Option<&str>,
+    ) -> Result<AccountDto, String> {
+        let mode = match launch_mode.trim() {
+            "desktop_client" | "browser_isolated" | "browser_app" | "default_browser" | "custom_exe" => {
+                launch_mode.trim()
+            }
+            other => return Err(format!("不支持的启动方式: {}", other)),
+        };
+
+        let conn = self.connect()?;
+        let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+
+        if let Some(exe) = custom_exe_path {
+            let clean_exe = if exe.trim().is_empty() {
+                String::new()
+            } else {
+                validate_local_application_exe(exe)?
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            conn.execute(
+                "UPDATE accounts
+                 SET launch_mode = ?1,
+                     custom_exe_path = ?2,
+                     window_mode = CASE WHEN ?1 = 'browser_app' THEN 'app' WHEN ?1 = 'browser_isolated' THEN 'standard' ELSE window_mode END,
+                     updated_at = ?3
+                 WHERE id = ?4",
+                params![mode, clean_exe, now, id],
+            )
+            .map_err(|e| format!("更新账号默认启动方式失败: {}", e))?;
+        } else {
+            conn.execute(
+                "UPDATE accounts
+                 SET launch_mode = ?1,
+                     window_mode = CASE WHEN ?1 = 'browser_app' THEN 'app' WHEN ?1 = 'browser_isolated' THEN 'standard' ELSE window_mode END,
+                     updated_at = ?2
+                 WHERE id = ?3",
+                params![mode, now, id],
+            )
+            .map_err(|e| format!("更新账号默认启动方式失败: {}", e))?;
+        }
+        self.get_account(id)
+    }
+
+    pub fn list_desktop_clients(&self) -> Result<Vec<DesktopClientDto>, String> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT platform_id, client_name, install_status, launch_kind, exe_path, app_id,
+                        detection_source, manual_override, multi_instance_supported, last_checked_at
+                 FROM desktop_clients
+                 ORDER BY platform_id ASC",
+            )
+            .map_err(|e| format!("查询桌面客户端表失败: {}", e))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(DesktopClientDto {
+                    platform_id: r.get(0)?,
+                    client_name: r.get(1)?,
+                    install_status: r.get(2)?,
+                    launch_kind: r.get(3)?,
+                    exe_path: r.get(4)?,
+                    app_id: r.get(5)?,
+                    detection_source: r.get(6)?,
+                    manual_override: r.get::<_, i64>(7)? != 0,
+                    multi_instance_supported: r.get::<_, i64>(8)? != 0,
+                    is_running: false,
+                    last_checked_at: r.get(9)?,
+                })
+            })
+            .map_err(|e| format!("读取桌面客户端记录失败: {}", e))?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item.map_err(|e| format!("解析桌面客户端记录失败: {}", e))?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_desktop_client(&self, dto: &DesktopClientDto) -> Result<(), String> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO desktop_clients (
+                platform_id, client_name, install_status, launch_kind, exe_path, app_id,
+                detection_source, manual_override, multi_instance_supported, last_checked_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(platform_id) DO UPDATE SET
+                client_name = excluded.client_name,
+                install_status = excluded.install_status,
+                launch_kind = excluded.launch_kind,
+                exe_path = excluded.exe_path,
+                app_id = excluded.app_id,
+                detection_source = excluded.detection_source,
+                manual_override = excluded.manual_override,
+                multi_instance_supported = excluded.multi_instance_supported,
+                last_checked_at = excluded.last_checked_at",
+            params![
+                dto.platform_id,
+                dto.client_name,
+                dto.install_status,
+                dto.launch_kind,
+                dto.exe_path,
+                dto.app_id,
+                dto.detection_source,
+                if dto.manual_override { 1 } else { 0 },
+                if dto.multi_instance_supported { 1 } else { 0 },
+                dto.last_checked_at
+            ],
+        )
+        .map_err(|e| format!("保存桌面客户端关联失败: {}", e))?;
+        Ok(())
     }
 
     pub fn reorder_accounts(&self, ordered_ids: &[String]) -> Result<(), String> {
@@ -1637,6 +1905,8 @@ mod tests {
                 custom_reset_time: "每3小时".to_string(),
                 quota_status: "known".to_string(),
                 quota_text: "剩余充足".to_string(),
+                launch_mode: "browser_isolated".to_string(),
+                custom_exe_path: String::new(),
                 browser: "edge".to_string(),
                 window_mode: "standard".to_string(),
                 network_mode: "proxy".to_string(),
@@ -1662,6 +1932,8 @@ mod tests {
                 custom_reset_time: String::new(),
                 quota_status: "unknown".to_string(),
                 quota_text: String::new(),
+                launch_mode: "browser_app".to_string(),
+                custom_exe_path: String::new(),
                 browser: "chrome".to_string(),
                 window_mode: "app".to_string(),
                 network_mode: "direct".to_string(),
@@ -1684,6 +1956,70 @@ mod tests {
         assert!(db.get_account(&acc2.id).unwrap().is_archived);
         db.set_accounts_archived(&[acc2.id.clone()], false).unwrap();
         assert!(!db.get_account(&acc2.id).unwrap().is_archived);
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn test_v1_to_v2_migration_preserves_accounts_and_proxies() {
+        let temp_root = std::env::temp_dir().join(format!("aihub_mig_{}", Uuid::new_v4().simple()));
+        ensure_standard_dirs(&temp_root).unwrap();
+        let db_path = temp_root.join("database").join("aihub.db");
+
+        // Build a synthetic V1.0 database matching user's live V1.0 structure
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, description TEXT NOT NULL, applied_at TEXT NOT NULL);
+                CREATE TABLE platforms (platform_id TEXT PRIMARY KEY, platform_name TEXT NOT NULL, official_url TEXT NOT NULL, icon TEXT NOT NULL DEFAULT '', color TEXT NOT NULL DEFAULT '#205EA6', category TEXT NOT NULL DEFAULT '通用', sort_order INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1, is_builtin INTEGER NOT NULL DEFAULT 0, notes TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+                CREATE TABLE account_groups (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, color TEXT NOT NULL DEFAULT '#24837B', sort_order INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+                CREATE TABLE tags (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, color TEXT NOT NULL DEFAULT '#5E409D', created_at TEXT NOT NULL);
+                CREATE TABLE proxy_configs (id TEXT PRIMARY KEY, name TEXT NOT NULL, proxy_type TEXT NOT NULL, host TEXT NOT NULL DEFAULT '', port INTEGER NOT NULL DEFAULT 0, username TEXT NOT NULL DEFAULT '', password_encrypted TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '', last_ip TEXT NOT NULL DEFAULT '', last_region TEXT NOT NULL DEFAULT '', last_latency_ms INTEGER, last_checked_at TEXT NOT NULL DEFAULT '', sort_order INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+                CREATE TABLE accounts (id TEXT PRIMARY KEY, platform_id TEXT NOT NULL, nickname TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '', group_id TEXT NOT NULL DEFAULT '', browser TEXT NOT NULL DEFAULT 'edge', window_mode TEXT NOT NULL DEFAULT 'standard', network_mode TEXT NOT NULL DEFAULT 'system', proxy_config_id TEXT NOT NULL DEFAULT '', custom_url TEXT NOT NULL DEFAULT '', is_favorite INTEGER NOT NULL DEFAULT 0, is_pinned INTEGER NOT NULL DEFAULT 0, is_archived INTEGER NOT NULL DEFAULT 0, sort_order INTEGER NOT NULL DEFAULT 0, profile_uuid TEXT NOT NULL UNIQUE, last_launched_at TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+                CREATE TABLE account_tags (account_id TEXT NOT NULL, tag_id TEXT NOT NULL, PRIMARY KEY (account_id, tag_id));
+                CREATE TABLE subscriptions (id TEXT PRIMARY KEY, account_id TEXT NOT NULL UNIQUE, plan_type TEXT NOT NULL DEFAULT 'Free', start_date TEXT NOT NULL DEFAULT '', expire_date TEXT NOT NULL DEFAULT '', custom_reset_time TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL);
+                CREATE TABLE usage_records (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, quota_status TEXT NOT NULL DEFAULT 'unknown', quota_text TEXT NOT NULL DEFAULT '', provider_type TEXT NOT NULL DEFAULT 'local_manual_v1', recorded_at TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '');
+                CREATE TABLE prompt_categories (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, sort_order INTEGER NOT NULL DEFAULT 0, is_builtin INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+                CREATE TABLE prompts (id TEXT PRIMARY KEY, category_id TEXT NOT NULL, title TEXT NOT NULL, content TEXT NOT NULL, tags_json TEXT NOT NULL DEFAULT '[]', is_favorite INTEGER NOT NULL DEFAULT 0, sort_order INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+                CREATE TABLE launch_history (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, account_nickname TEXT NOT NULL, platform_name TEXT NOT NULL, browser TEXT NOT NULL, window_mode TEXT NOT NULL, network_label TEXT NOT NULL, action_type TEXT NOT NULL, launched_at TEXT NOT NULL);
+                CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+
+                INSERT INTO schema_migrations VALUES (1, 'V1.0', '2026-12-27 12:00:00');
+                INSERT INTO platforms VALUES ('chatgpt', 'ChatGPT', 'https://chatgpt.com/', 'GPT', '#66800B', '海外', 1, 1, 1, '', '2026-12-27', '2026-12-27');
+                INSERT INTO platforms VALUES ('gemini', 'Gemini', 'https://gemini.google.com/', 'GEM', '#205EA6', '海外', 2, 1, 1, '', '2026-12-27', '2026-12-27');
+                INSERT INTO platforms VALUES ('workbuddy', 'WorkBuddy', 'https://workbuddy.ai/', 'WB', '#24837B', '办公', 12, 1, 1, '', '2026-12-27', '2026-12-27');
+                INSERT INTO proxy_configs VALUES ('px-gpt', 'ChatGPT 美国高速01', 'http', '127.0.0.1', 17901, '', '', '', '', '', NULL, '', 4, '2026-12-27', '2026-12-27');
+                INSERT INTO proxy_configs VALUES ('px-gem', 'Gemini 香港高速01', 'http', '127.0.0.1', 17902, '', '', '', '', '', NULL, '', 5, '2026-12-27', '2026-12-27');
+                INSERT INTO accounts VALUES ('acc-1', 'chatgpt', 'ChatGPT 主号', '', '', '', 'chrome', 'app', 'proxy', 'px-gpt', '', 1, 1, 0, 1, '11111111-1111-1111-1111-111111111111', '', '2026-12-27', '2026-12-27');
+                INSERT INTO accounts VALUES ('acc-2', 'workbuddy', 'WorkBuddy 账号', '', '', '', 'edge', 'standard', 'direct', '', '', 0, 0, 0, 2, '22222222-2222-2222-2222-222222222222', '', '2026-12-27', '2026-12-27');
+                ",
+            )
+            .unwrap();
+        }
+
+        let db = Database::open(&temp_root).expect("V1->V2 migration should succeed");
+        assert_eq!(db.schema_version().unwrap(), 2);
+
+        let accounts = db.list_accounts().unwrap();
+        assert_eq!(accounts.len(), 2);
+        let a1 = accounts.iter().find(|a| a.id == "acc-1").unwrap();
+        assert_eq!(a1.launch_mode, "browser_app");
+        assert_eq!(a1.proxy_config_id, "px-gpt");
+        assert_eq!(a1.network_label, "ChatGPT 专用线路");
+        assert_eq!(a1.profile_uuid, "11111111-1111-1111-1111-111111111111");
+
+        let a2 = accounts.iter().find(|a| a.id == "acc-2").unwrap();
+        assert_eq!(a2.launch_mode, "browser_isolated");
+        assert_eq!(a2.platform_name, "WorkBuddy 国内版");
+
+        let proxies = db.list_proxies().unwrap();
+        assert_eq!(proxies.iter().find(|p| p.id == "px-gpt").unwrap().port, 17901);
+        assert_eq!(proxies.iter().find(|p| p.id == "px-gem").unwrap().name, "Gemini 专用线路");
+
+        let plats = db.list_platforms().unwrap();
+        assert!(plats.iter().any(|p| p.platform_id == "antigravity"));
+        assert!(plats.iter().any(|p| p.platform_id == "workbuddy_ai"));
 
         let _ = fs::remove_dir_all(&temp_root);
     }

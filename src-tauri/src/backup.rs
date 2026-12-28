@@ -197,13 +197,22 @@ pub fn restore_safe_backup(db: &Database, file_path: &str) -> Result<usize, Stri
         }
         // Re-insert preserving original id and profile_uuid so existing local profile folders reconnect seamlessly
         let conn = db.connect()?;
+        let effective_launch_mode = if acc.launch_mode.trim().is_empty() {
+            if acc.window_mode == "app" {
+                "browser_app".to_string()
+            } else {
+                "browser_isolated".to_string()
+            }
+        } else {
+            acc.launch_mode.clone()
+        };
         conn.execute(
             "INSERT OR IGNORE INTO accounts (
                 id, platform_id, nickname, notes, email, group_id,
-                browser, window_mode, network_mode, proxy_config_id, custom_url,
+                browser, window_mode, launch_mode, custom_exe_path, network_mode, proxy_config_id, custom_url,
                 is_favorite, is_pinned, is_archived, sort_order, profile_uuid,
                 last_launched_at, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
             params![
                 acc.id,
                 acc.platform_id,
@@ -213,6 +222,8 @@ pub fn restore_safe_backup(db: &Database, file_path: &str) -> Result<usize, Stri
                 acc.group_id,
                 acc.browser,
                 acc.window_mode,
+                effective_launch_mode,
+                acc.custom_exe_path,
                 acc.network_mode,
                 acc.proxy_config_id,
                 acc.custom_url,
@@ -272,6 +283,8 @@ mod tests {
             custom_reset_time: "".to_string(),
             quota_status: "unknown".to_string(),
             quota_text: "".to_string(),
+            launch_mode: "browser_isolated".to_string(),
+            custom_exe_path: "".to_string(),
             browser: "edge".to_string(),
             window_mode: "standard".to_string(),
             network_mode: "system".to_string(),

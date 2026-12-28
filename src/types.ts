@@ -94,6 +94,27 @@ export interface UsageSnapshot {
   recordedAt: string;
 }
 
+export type LaunchMode =
+  | "desktop_client"
+  | "browser_isolated"
+  | "browser_app"
+  | "default_browser"
+  | "custom_exe";
+
+export interface DesktopClientDto {
+  platformId: string;
+  clientName: string;
+  installStatus: "detected" | "manual" | "not_detected" | string;
+  launchKind: "exe" | "aumid" | "none" | string;
+  exePath: string;
+  appId: string;
+  detectionSource: string;
+  manualOverride: boolean;
+  multiInstanceSupported: boolean;
+  isRunning: boolean;
+  lastCheckedAt: string;
+}
+
 export interface AccountDto {
   id: string;
   platformId: string;
@@ -106,6 +127,8 @@ export interface AccountDto {
   groupId: string;
   groupName: string;
   tags: TagDto[];
+  launchMode: LaunchMode | string;
+  customExePath: string;
   browser: "edge" | "chrome" | string;
   windowMode: "standard" | "app" | string;
   networkMode: "system" | "direct" | "proxy" | string;
@@ -139,6 +162,8 @@ export interface AccountInput {
   customResetTime: string;
   quotaStatus: string;
   quotaText: string;
+  launchMode: LaunchMode | string;
+  customExePath: string;
   browser: string;
   windowMode: string;
   networkMode: string;
@@ -222,6 +247,7 @@ export interface LaunchActionResultDto {
 
 export interface BootstrapBundleDto {
   platforms: PlatformDto[];
+  desktopClients: DesktopClientDto[];
   accounts: AccountDto[];
   runtimes: AccountRuntimeDto[];
   groups: GroupDto[];

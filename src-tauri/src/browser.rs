@@ -214,6 +214,17 @@ pub fn open_or_activate_account(
     force_new_window: bool,
     override_mode: Option<&str>, // Some("standard") or Some("app")
 ) -> Result<LaunchActionResultDto, String> {
+    open_or_activate_account_with_browser(db, acc, tracker, force_new_window, override_mode, None)
+}
+
+pub fn open_or_activate_account_with_browser(
+    db: &Database,
+    acc: &AccountDto,
+    tracker: &ProcessTracker,
+    force_new_window: bool,
+    override_mode: Option<&str>,    // Some("standard") or Some("app")
+    override_browser: Option<&str>, // Some("edge") or Some("chrome")
+) -> Result<LaunchActionResultDto, String> {
     let profile_dir = profile_dir_for_uuid(&db.data_root, &acc.profile_uuid)?;
     fs::create_dir_all(&profile_dir)
         .map_err(|e| format!("创建账号隔离目录失败: {}", e))?;
@@ -244,7 +255,8 @@ pub fn open_or_activate_account(
     // 2. Validate URL & resolve genuine Edge/Chrome path
     let target_url = validate_http_url(&acc.effective_url, false)?;
     let settings = db.get_settings_map()?;
-    let exe_path = resolve_effective_browser_exe(&acc.browser, &settings)?;
+    let chosen_browser = override_browser.unwrap_or(&acc.browser);
+    let exe_path = resolve_effective_browser_exe(chosen_browser, &settings)?;
 
     // 3. Construct independent argument array (NEVER shell-concatenated, zero unsafe security flags)
     let mut args: Vec<String> = vec![

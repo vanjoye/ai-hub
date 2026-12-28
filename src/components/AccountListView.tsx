@@ -23,7 +23,8 @@ import {
 } from "lucide-react";
 import { hubApi } from "../api";
 import { useHubStore } from "../store/useHubStore";
-import { AccountDto, IpTestResultDto } from "../types";
+import { AccountDto, IpTestResultDto, LaunchMode } from "../types";
+import { LaunchModeBadge, SplitLaunchButton } from "./SplitLaunchButton";
 import {
   Badge,
   Button,
@@ -75,6 +76,11 @@ export function AccountListView() {
   // Safe Delete Confirmation Modal (default retains browser profile directory!)
   const [deleteTarget, setDeleteTarget] = useState<AccountDto | null>(null);
   const [permanentDeleteBrowserData, setPermanentDeleteBrowserData] = useState(false);
+
+  // Set Default Launch Mode Quick Modal
+  const [defaultModeAcc, setDefaultModeAcc] = useState<AccountDto | null>(null);
+  const [defaultModeChoice, setDefaultModeChoice] = useState<LaunchMode>("browser_isolated");
+  const [defaultCustomExe, setDefaultCustomExe] = useState("");
 
   const isArchivedView = activeNav === "archived";
   const navPlatformId = activeNav.startsWith("platform:")
@@ -160,6 +166,61 @@ export function AccountListView() {
       notify(res.message, "success");
       await loadBootstrap();
       window.setTimeout(() => void refreshRuntimes(), 750);
+    } catch (err) {
+      notify(String(err), "error");
+    }
+  };
+
+  const handleDefaultLaunch = async (acc: AccountDto) => {
+    try {
+      const res = await hubApi.launchAccountWithMode(acc.id);
+      notify(res.message, "success");
+      await loadBootstrap();
+      window.setTimeout(() => void refreshRuntimes(), 750);
+    } catch (err) {
+      notify(String(err), "error");
+    }
+  };
+
+  const handleTempLaunch = async (
+    acc: AccountDto,
+    tempMode: string,
+    tempBrowser?: string
+  ) => {
+    try {
+      if (tempMode === "custom_exe" && !acc.customExePath.trim()) {
+        const picked = await hubApi.pickLocalExe(`选择用于临时启动「${acc.nickname}」的程序`);
+        if (!picked) return;
+        const res = await hubApi.testCustomExeLaunch(picked);
+        notify(res.message, "success");
+        return;
+      }
+      const res = await hubApi.launchAccountWithMode(acc.id, tempMode, tempBrowser);
+      notify(res.message, "success");
+      await loadBootstrap();
+      window.setTimeout(() => void refreshRuntimes(), 750);
+    } catch (err) {
+      notify(String(err), "error");
+    }
+  };
+
+  const openSetDefaultModeModal = (acc: AccountDto) => {
+    setDefaultModeAcc(acc);
+    setDefaultModeChoice((acc.launchMode as LaunchMode) || "browser_isolated");
+    setDefaultCustomExe(acc.customExePath || "");
+  };
+
+  const handleSaveDefaultMode = async () => {
+    if (!defaultModeAcc) return;
+    try {
+      await hubApi.setAccountDefaultLaunchMode(
+        defaultModeAcc.id,
+        defaultModeChoice,
+        defaultModeChoice === "custom_exe" ? defaultCustomExe : undefined
+      );
+      setDefaultModeAcc(null);
+      await loadBootstrap();
+      notify("已更新账号默认启动方式", "success");
     } catch (err) {
       notify(String(err), "error");
     }
@@ -724,6 +785,7 @@ export function AccountListView() {
                           />
                         )}
                         <Badge tone="primary">{acc.subscription.planType}</Badge>
+                        <LaunchModeBadge acc={acc} />
                         {acc.groupName && (
                           <Badge tone="neutral">{acc.groupName}</Badge>
                         )}
@@ -792,14 +854,13 @@ export function AccountListView() {
                     </div>
 
                     <div className="flex items-center gap-1.5">
-                      <Button
-                        variant={running ? "accent" : "primary"}
-                        size="sm"
-                        onClick={() => void handleOpenOrSwitch(acc, false)}
-                      >
-                        {running ? <ExternalLink size={12} /> : <Play size={12} />}
-                        {running ? "切换" : "打开"}
-                      </Button>
+                      <SplitLaunchButton
+                        acc={acc}
+                        isRunning={running}
+                        onDefaultLaunch={(a) => void handleDefaultLaunch(a)}
+                        onTempLaunch={(a, m, b) => void handleTempLaunch(a, m, b)}
+                        onOpenDefaultSettings={openSetDefaultModeModal}
+                      />
                       {renderMoreMenu(acc, running)}
                     </div>
                   </div>
@@ -837,8 +898,11 @@ export function AccountListView() {
                             />
                           )}
                         </div>
-                        <div className="text-xs text-fx-tx2">
-                          {acc.platformName} · {acc.subscription.planType}
+                        <div className="text-xs text-fx-tx2 flex items-center gap-1.5 flex-wrap mt-0.5">
+                          <span>
+                            {acc.platformName} · {acc.subscription.planType}
+                          </span>
+                          <LaunchModeBadge acc={acc} />
                         </div>
                       </div>
                     </div>
@@ -872,14 +936,13 @@ export function AccountListView() {
 
                   <div className="flex items-center justify-between pt-1 mt-auto">
                     <div className="flex items-center gap-1.5">
-                      <Button
-                        variant={running ? "accent" : "primary"}
-                        size="sm"
-                        onClick={() => void handleOpenOrSwitch(acc, false)}
-                      >
-                        {running ? <ExternalLink size={12} /> : <Play size={12} />}
-                        {running ? "切换窗口" : "打开环境"}
-                      </Button>
+                      <SplitLaunchButton
+                        acc={acc}
+                        isRunning={running}
+                        onDefaultLaunch={(a) => void handleDefaultLaunch(a)}
+                        onTempLaunch={(a, m, b) => void handleTempLaunch(a, m, b)}
+                        onOpenDefaultSettings={openSetDefaultModeModal}
+                      />
                       {running && (
                         <Button
                           variant="secondary"
@@ -1056,6 +1119,69 @@ export function AccountListView() {
           <Button variant="danger" onClick={() => void handleConfirmDelete()}>
             <Trash2 size={13} />
             {permanentDeleteBrowserData ? "永久删除记录与数据" : "仅删除管理记录"}
+          </Button>
+        </div>
+      </Modal>
+
+      {/* Set Default Launch Mode Modal */}
+      <Modal
+        open={Boolean(defaultModeAcc)}
+        onClose={() => setDefaultModeAcc(null)}
+        title={`设置默认启动方式 · ${defaultModeAcc?.nickname ?? ""}`}
+        maxWidth="max-w-md"
+      >
+        <div className="p-5 space-y-3.5 text-xs">
+          <div>
+            <label className="block font-semibold text-fx-tx2 mb-1">
+              默认启动方式
+            </label>
+            <select
+              value={defaultModeChoice}
+              onChange={(e) => setDefaultModeChoice(e.target.value as LaunchMode)}
+              className="w-full h-8.5 px-2.5 rounded-[8px] bg-fx-bg2 border border-fx-border2"
+            >
+              <option value="desktop_client">官方桌面客户端</option>
+              <option value="browser_isolated">独立浏览器窗口</option>
+              <option value="browser_app">App 应用窗口</option>
+              <option value="default_browser">默认浏览器标签页</option>
+              <option value="custom_exe">自定义 EXE 程序</option>
+            </select>
+          </div>
+          {defaultModeChoice === "custom_exe" && (
+            <div>
+              <label className="block font-semibold text-fx-tx2 mb-1">
+                本地应用程序路径 (.exe)
+              </label>
+              <div className="flex gap-1.5">
+                <input
+                  type="text"
+                  value={defaultCustomExe}
+                  onChange={(e) => setDefaultCustomExe(e.target.value)}
+                  className="flex-1 h-8.5 px-2.5 rounded-[8px] bg-fx-bg2 border border-fx-border2 font-mono"
+                />
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={async () => {
+                    const p = await hubApi.pickLocalExe("选择本地应用程序 (.exe)");
+                    if (p) setDefaultCustomExe(p);
+                  }}
+                >
+                  选择
+                </Button>
+              </div>
+            </div>
+          )}
+          <p className="text-fx-tx2">
+            保存后，直接点击该账号的「打开」按钮将使用此方式启动；下拉菜单里的临时打开不会改变此默认设置。
+          </p>
+        </div>
+        <div className="px-5 py-3 bg-fx-bg2 border-t border-fx-border flex justify-end gap-2">
+          <Button variant="secondary" onClick={() => setDefaultModeAcc(null)}>
+            取消
+          </Button>
+          <Button variant="primary" onClick={() => void handleSaveDefaultMode()}>
+            保存默认启动方式
           </Button>
         </div>
       </Modal>

@@ -3,6 +3,7 @@
 mod backup;
 mod browser;
 mod db;
+mod desktop_client;
 mod logger;
 mod models;
 mod network;
@@ -15,11 +16,16 @@ use backup::{export_safe_backup, list_backup_files, restore_safe_backup};
 use browser::{
     auto_detect_chrome, auto_detect_edge, close_all_managed_browsers,
     close_isolated_account_window, create_account_desktop_shortcut,
-    get_accounts_runtime_snapshot, open_or_activate_account, profile_dir_for_uuid,
-    resolve_effective_browser_exe, switch_to_running_account_window, tile_selected_accounts,
-    ProcessTracker,
+    get_accounts_runtime_snapshot, open_or_activate_account, open_or_activate_account_with_browser,
+    profile_dir_for_uuid, resolve_effective_browser_exe, switch_to_running_account_window,
+    tile_selected_accounts, ProcessTracker,
 };
 use db::{persist_data_root_choice, resolve_data_root, Database, CURRENT_SCHEMA_VERSION};
+use desktop_client::{
+    clear_manual_client_override, get_desktop_clients_with_status,
+    launch_or_activate_custom_exe, launch_or_activate_desktop_client,
+    scan_and_sync_desktop_clients, set_manual_client_path,
+};
 use logger::write_app_log;
 use models::*;
 use network::{check_proxy_by_id, run_manual_ip_test};
@@ -80,6 +86,7 @@ fn build_system_overview(db: &Database) -> Result<SystemOverviewDto, String> {
 fn get_bootstrap_bundle(state: State<'_, AppState>) -> Result<BootstrapBundleDto, String> {
     let db = state.db()?;
     let platforms = db.list_platforms()?;
+    let desktop_clients = get_desktop_clients_with_status(&db)?;
     let accounts = db.list_accounts()?;
     let runtimes = get_accounts_runtime_snapshot(&db.data_root, &accounts);
     let groups = db.list_groups()?;
@@ -93,6 +100,7 @@ fn get_bootstrap_bundle(state: State<'_, AppState>) -> Result<BootstrapBundleDto
 
     Ok(BootstrapBundleDto {
         platforms,
+        desktop_clients,
         accounts,
         runtimes,
         groups,
@@ -530,6 +538,152 @@ fn execute_app_exit(
     Ok(())
 }
 
+pub(crate) fn dispatch_account_launch(
+    db: &Database,
+    acc: &AccountDto,
+    tracker: &ProcessTracker,
+    temp_mode: Option<&str>,
+    temp_browser: Option<&str>,
+    force_new_window: bool,
+) -> Result<LaunchActionResultDto, String> {
+    let effective_mode = temp_mode.unwrap_or(&acc.launch_mode);
+    match effective_mode {
+        "desktop_client" => {
+            let res = launch_or_activate_desktop_client(db, &acc.platform_id)?;
+            let action_label = if res.action == "activated_existing" {
+                "切换桌面客户端"
+            } else {
+                "启动桌面客户端"
+            };
+            let ts = db.record_launch_event(acc, action_label)?;
+            Ok(LaunchActionResultDto {
+                launched_at: ts,
+                ..res
+            })
+        }
+        "browser_app" => open_or_activate_account_with_browser(
+            db,
+            acc,
+            tracker,
+            force_new_window,
+            Some("app"),
+            temp_browser,
+        ),
+        "default_browser" => {
+            let valid_url = validation::validate_http_url(&acc.effective_url, false)?;
+            win32::open_url_in_default_browser(&valid_url)?;
+            let ts = db.record_launch_event(acc, "默认浏览器打开")?;
+            Ok(LaunchActionResultDto {
+                action: "launched_new".to_string(),
+                launched_at: ts,
+                message: format!("已使用 Windows 默认浏览器打开「{}」", acc.nickname),
+            })
+        }
+        "custom_exe" => {
+            if acc.custom_exe_path.trim().is_empty() {
+                return Err("该账号尚未配置自定义 EXE 程序路径，请先编辑或选择本地程序".to_string());
+            }
+            let res = launch_or_activate_custom_exe(&acc.custom_exe_path)?;
+            let action_label = if res.action == "activated_existing" {
+                "切换自定义程序"
+            } else {
+                "启动自定义程序"
+            };
+            let ts = db.record_launch_event(acc, action_label)?;
+            Ok(LaunchActionResultDto {
+                launched_at: ts,
+                ..res
+            })
+        }
+        _ => open_or_activate_account_with_browser(
+            db,
+            acc,
+            tracker,
+            force_new_window,
+            Some("standard"),
+            temp_browser,
+        ),
+    }
+}
+
+#[tauri::command]
+fn launch_account_with_mode(
+    id: String,
+    temp_mode: Option<String>,
+    temp_browser: Option<String>,
+    force_new_window: Option<bool>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<LaunchActionResultDto, String> {
+    let db = state.db()?;
+    let acc = db.get_account(&id)?;
+    let res = dispatch_account_launch(
+        &db,
+        &acc,
+        &state.tracker,
+        temp_mode.as_deref(),
+        temp_browser.as_deref(),
+        force_new_window.unwrap_or(false),
+    )?;
+    refresh_tray_menu(&app);
+    Ok(res)
+}
+
+#[tauri::command]
+fn set_account_default_launch_mode(
+    id: String,
+    launch_mode: String,
+    custom_exe_path: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<AccountDto, String> {
+    let db = state.db()?;
+    db.update_account_launch_mode(&id, &launch_mode, custom_exe_path.as_deref())
+}
+
+#[tauri::command]
+fn detect_desktop_clients(state: State<'_, AppState>) -> Result<Vec<DesktopClientDto>, String> {
+    let db = state.db()?;
+    scan_and_sync_desktop_clients(&db)
+}
+
+#[tauri::command]
+fn set_manual_desktop_client(
+    platform_id: String,
+    exe_path: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<DesktopClientDto>, String> {
+    let db = state.db()?;
+    set_manual_client_path(&db, &platform_id, &exe_path)
+}
+
+#[tauri::command]
+fn clear_manual_desktop_client(
+    platform_id: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<DesktopClientDto>, String> {
+    let db = state.db()?;
+    clear_manual_client_override(&db, &platform_id)
+}
+
+#[tauri::command]
+fn test_desktop_client_launch(
+    platform_id: String,
+    state: State<'_, AppState>,
+) -> Result<LaunchActionResultDto, String> {
+    let db = state.db()?;
+    launch_or_activate_desktop_client(&db, &platform_id)
+}
+
+#[tauri::command]
+fn test_custom_exe_launch(exe_path: String) -> Result<LaunchActionResultDto, String> {
+    launch_or_activate_custom_exe(&exe_path)
+}
+
+#[tauri::command]
+fn pick_local_exe_cmd(title: Option<String>) -> Result<Option<String>, String> {
+    win32::pick_exe_file_dialog(title.as_deref().unwrap_or("选择本地应用程序 (.exe)"))
+}
+
 fn try_handle_cli_shortcut_launch() -> bool {
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--launch") {
@@ -538,7 +692,7 @@ fn try_handle_cli_shortcut_launch() -> bool {
             if let Ok(db) = Database::open(&root) {
                 if let Ok(acc) = db.get_account(account_id) {
                     let tracker = ProcessTracker::new();
-                    let _ = open_or_activate_account(&db, &acc, &tracker, false, None);
+                    let _ = dispatch_account_launch(&db, &acc, &tracker, None, None, false);
                 }
             }
             return true;
@@ -555,7 +709,7 @@ fn main() {
     let initial_root = resolve_data_root();
     let initial_db = Database::open(&initial_root).expect("无法初始化本地 SQLite 数据库");
     let saved_settings = initial_db.get_settings_map().unwrap_or_default();
-    write_app_log(&initial_root, "INFO", "AI Hub (Zhixia) V1.0 started");
+    write_app_log(&initial_root, "INFO", "AI Hub (Zhixia) V1.1 started");
 
     tauri::Builder::default()
         .manage(AppState {
@@ -645,6 +799,14 @@ fn main() {
             update_accounts_order,
             remove_account,
             open_account_browser,
+            launch_account_with_mode,
+            set_account_default_launch_mode,
+            detect_desktop_clients,
+            set_manual_desktop_client,
+            clear_manual_desktop_client,
+            test_desktop_client_launch,
+            test_custom_exe_launch,
+            pick_local_exe_cmd,
             activate_account_window,
             close_account_browser,
             close_all_browsers,

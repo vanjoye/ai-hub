@@ -1,7 +1,7 @@
 [package]
 name = "ai-hub"
-version = "1.0.0"
-description = "AI Hub (智匣) V1.0 — 本地运行的 AI 多账号隔离管理桌面工具"
+version = "1.1.0"
+description = "AI Hub (智匣) V1.1 — 本地运行的 AI 多账号多启动方式管理桌面工具"
 authors = ["AI Hub Local Team"]
 license = "MIT"
 edition = "2021"
